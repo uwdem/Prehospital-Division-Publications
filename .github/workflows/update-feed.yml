@@ -35,6 +35,7 @@ jobs:
       - name: Run feed generator
         env:
           SCOPUS_API_KEY: ${{ secrets.SCOPUS_API_KEY }}
+          CROSSREF_MAILTO: mspigner@medicine.wisc.edu
         run: Rscript generate_feed.R
 
       - name: Deploy to GitHub Pages
