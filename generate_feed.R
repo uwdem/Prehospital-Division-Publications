@@ -2,15 +2,25 @@
 # Queries the Scopus API for publications by specified authors (via AU-ID)
 # and generates an RSS XML feed file.
 #
+# Publication dates: Scopus's prism:coverDate is the *issue* (cover) date,
+# not the date the article actually appeared. For online-first articles this
+# can be months off (often in the future). This script therefore looks up each
+# DOI in Crossref and uses the earliest of the online / print publication
+# dates, falling back to the Scopus cover date only when Crossref has nothing.
+#
 # Required environment variable: SCOPUS_API_KEY
+# Optional environment variable: CROSSREF_MAILTO (a contact email; Crossref
+#   routes requests that include one to its faster "polite" pool)
 # Output: docs/feed.xml (served by GitHub Pages)
 
 library(httr2)
 library(xml2)
 library(glue)
-library(jsonlite)
 
 `%||%` <- function(x, y) if (is.null(x)) y else x
+
+# RSS dates must use English day/month names regardless of the server locale
+invisible(Sys.setlocale("LC_TIME", "C"))
 
 # --- Configuration -----------------------------------------------------------
 
@@ -36,10 +46,7 @@ feed_description <- "Recent publications from the UW Prehospital Division."
 feed_link        <- "https://uwdem.github.io/Prehospital-Division-Publications/feed.xml"
 max_per_author   <- 25
 
-api_key <- Sys.getenv("SCOPUS_API_KEY")
-if (nchar(api_key) == 0) {
-  stop("SCOPUS_API_KEY environment variable is not set.")
-}
+crossref_mailto  <- Sys.getenv("CROSSREF_MAILTO")
 
 # --- Helper functions --------------------------------------------------------
 
@@ -57,21 +64,78 @@ xml_escape <- function(text) {
   text
 }
 
-# Extract UW group authors from entry's author list
-# Extract ALL authors from entry's author list
+safe_as_date <- function(x) {
+  if (is.null(x) || length(x) == 0 || is.na(x) || nchar(x) == 0) return(as.Date(NA))
+  tryCatch(as.Date(x), error = function(e) as.Date(NA))
+}
+
+# Crossref dates look like {"date-parts": [[2024, 3, 15]]}; month and/or day
+# can be missing, in which case we pad with 1 (e.g. 2024 -> 2024-01-01).
+date_from_parts <- function(field) {
+  parts <- field[["date-parts"]][[1]]
+  if (is.null(parts) || length(parts) == 0 || is.null(parts[[1]])) {
+    return(as.Date(NA))
+  }
+  y <- as.integer(parts[[1]])
+  m <- if (length(parts) >= 2 && !is.null(parts[[2]])) as.integer(parts[[2]]) else 1L
+  d <- if (length(parts) >= 3 && !is.null(parts[[3]])) as.integer(parts[[3]]) else 1L
+  safe_as_date(sprintf("%04d-%02d-%02d", y, m, d))
+}
+
+# Pick the best publication date out of a Crossref "message" object:
+# earliest of published-online / published-print, else "issued".
+crossref_best_date <- function(msg) {
+  candidates <- c(
+    date_from_parts(msg[["published-online"]]),
+    date_from_parts(msg[["published-print"]])
+  )
+  candidates <- candidates[!is.na(candidates)]
+  if (length(candidates) > 0) return(min(candidates))
+  date_from_parts(msg[["issued"]])
+}
+
+get_crossref_date <- function(doi) {
+  if (nchar(doi) == 0) return(as.Date(NA))
+
+  url <- paste0("https://api.crossref.org/works/",
+                utils::URLencode(doi, reserved = TRUE))
+
+  ua <- if (nchar(crossref_mailto) > 0) {
+    paste0("PrehospitalPubsFeed/1.0 (mailto:", crossref_mailto, ")")
+  } else {
+    "PrehospitalPubsFeed/1.0"
+  }
+
+  resp <- tryCatch(
+    request(url) |>
+      req_user_agent(ua) |>
+      req_retry(max_tries = 3) |>
+      req_error(is_error = function(resp) FALSE) |>
+      req_perform(),
+    error = function(e) NULL
+  )
+
+  if (is.null(resp) || resp_status(resp) != 200) return(as.Date(NA))
+
+  msg <- tryCatch(resp_body_json(resp)[["message"]], error = function(e) NULL)
+  if (is.null(msg)) return(as.Date(NA))
+  crossref_best_date(msg)
+}
+
+# Extract ALL authors from entry's author list.
+# NOTE: the Scopus Search API only returns the "author" array in the COMPLETE
+# view, which this script does not request. In the default view this falls
+# back to dc:creator (first author only).
 get_all_authors <- function(entry) {
   authors <- entry[["author"]]
-  
+
   if (is.null(authors)) {
-    # Fallback if the specific author list isn't there
     return(entry[["dc:creator"]] %||% "Unknown Author")
   }
 
-  # Scopus usually returns a list of author objects
-  # We extract "authname" (e.g., "Spigner M.") from each
   all_names <- sapply(authors, function(a) a[["authname"]] %||% "")
   all_names <- all_names[nchar(all_names) > 0]
-  
+
   if (length(all_names) == 0) {
     return(entry[["dc:creator"]] %||% "Unknown Author")
   }
@@ -81,7 +145,7 @@ get_all_authors <- function(entry) {
 
 # --- Query Scopus API (one author at a time) ---------------------------------
 
-query_author <- function(au_id) {
+query_author <- function(au_id, api_key) {
   query <- paste0("AU-ID(", au_id, ")")
   message(glue("  Querying {query}..."))
 
@@ -120,19 +184,28 @@ query_author <- function(au_id) {
   return(entries)
 }
 
+# Only run the pipeline when executed with Rscript. This lets you source()
+# the file to test the helper functions above without calling the APIs.
+if (sys.nframe() == 0L) {
+
+api_key <- Sys.getenv("SCOPUS_API_KEY")
+if (nchar(api_key) == 0) {
+  stop("SCOPUS_API_KEY environment variable is not set.")
+}
+
 message("Querying Scopus API for each author...")
 all_entries <- list()
 for (au_id in author_ids) {
-  entries <- query_author(au_id)
+  entries <- query_author(au_id, api_key)
   all_entries <- c(all_entries, entries)
   Sys.sleep(0.5)
 }
 
-# Deduplicate by DOI or title
+# Deduplicate by DOI or title (DOIs compared case-insensitively)
 seen <- character(0)
 unique_entries <- list()
 for (entry in all_entries) {
-  doi   <- entry[["prism:doi"]] %||% ""
+  doi   <- tolower(entry[["prism:doi"]] %||% "")
   title <- entry[["dc:title"]]  %||% ""
   key   <- if (nchar(doi) > 0) doi else title
 
@@ -144,11 +217,33 @@ for (entry in all_entries) {
 
 message(glue("Total unique articles: {length(unique_entries)}"))
 
-# Sort by cover date (newest first)
-dates <- sapply(unique_entries, function(e) {
-  e[["prism:coverDate"]] %||% "1900-01-01"
-})
-unique_entries <- unique_entries[order(dates, decreasing = TRUE)]
+# --- Resolve publication dates -----------------------------------------------
+
+message("Looking up publication dates in Crossref...")
+n_crossref <- 0L
+for (i in seq_along(unique_entries)) {
+  e   <- unique_entries[[i]]
+  doi <- e[["prism:doi"]] %||% ""
+
+  d <- get_crossref_date(doi)
+  if (!is.na(d)) {
+    n_crossref <- n_crossref + 1L
+  } else {
+    d <- safe_as_date(e[["prism:coverDate"]])   # fallback: Scopus cover date
+  }
+
+  # Stored as "YYYY-MM-DD" (or "" if unknown) for sorting and output
+  unique_entries[[i]][["pub_date"]] <- if (is.na(d)) "" else format(d, "%Y-%m-%d")
+  Sys.sleep(0.1)
+}
+message(glue("  Crossref dates found for {n_crossref} of {length(unique_entries)} articles ",
+             "(the rest use the Scopus cover date)."))
+
+# Sort by resolved publication date (newest first; unknown dates last)
+dates <- as.Date(vapply(unique_entries,
+                        function(e) if (nchar(e$pub_date) > 0) e$pub_date else NA_character_,
+                        character(1)))
+unique_entries <- unique_entries[order(dates, decreasing = TRUE, na.last = TRUE)]
 
 # --- Build RSS XML ------------------------------------------------------------
 
@@ -157,7 +252,7 @@ items_xml <- vapply(unique_entries, function(entry) {
   doi     <- safe_get(entry, "prism:doi", "")
   journal <- safe_get(entry, "prism:publicationName", "")
   eid     <- safe_get(entry, "eid", "")
-  date    <- safe_get(entry, "prism:coverDate", "")
+  date    <- safe_get(entry, "pub_date", "")
 
   all_authors <- get_all_authors(entry)
 
@@ -165,31 +260,31 @@ items_xml <- vapply(unique_entries, function(entry) {
   if (nchar(eid) > 0) {
     link <- paste0("https://www.scopus.com/record/display.uri?eid=", eid, "&amp;origin=resultslist")
   } else if (nchar(doi) > 0) {
-    link <- paste0("https://doi.org/", doi)
+    link <- xml_escape(paste0("https://doi.org/", doi))
   } else {
-    link <- safe_get(entry, "prism:url", "#")
+    link <- xml_escape(safe_get(entry, "prism:url", "#"))
   }
 
   desc_body <- ""
   if (nchar(journal) > 0) desc_body <- paste0(journal, "<br />")
   if (nchar(doi) > 0)     desc_body <- paste0(desc_body, "DOI: ", doi)
 
-  pub_date <- ""
-  if (nchar(date) > 0) {
-    parsed_date <- tryCatch(as.Date(date), error = function(e) NA)
-    if (!is.na(parsed_date)) {
-      pub_date <- format(parsed_date, "%a, %d %b %Y 00:00:00 +0000")
-    }
+  # Omit <pubDate> entirely when unknown (an empty <pubDate></pubDate> is invalid RSS)
+  pub_date_xml <- ""
+  parsed_date <- safe_as_date(date)
+  if (!is.na(parsed_date)) {
+    pub_date_xml <- paste0("\n      <pubDate>",
+                           format(parsed_date, "%a, %d %b %Y 00:00:00 +0000"),
+                           "</pubDate>")
   }
 
-  glue("    <item>
+  as.character(glue("    <item>
       <title>{title}</title>
       <link>{link}</link>
       <description><![CDATA[{desc_body}]]></description>
-      <dc:creator><![CDATA[{all_authors}]]></dc:creator>
-      <pubDate>{pub_date}</pubDate>
+      <dc:creator><![CDATA[{all_authors}]]></dc:creator>{pub_date_xml}
       <guid isPermaLink=\"true\">{link}</guid>
-    </item>")
+    </item>"))
 }, character(1))
 
 build_date <- format(Sys.time(), "%a, %d %b %Y %H:%M:%S +0000", tz = "UTC")
@@ -206,12 +301,14 @@ rss_xml <- glue('<?xml version="1.0" encoding="UTF-8"?>
   </channel>
 </rss>')
 
+# Stop (instead of publishing a broken feed) if the XML is malformed
+invisible(xml2::read_xml(rss_xml))
+
 # --- Write Output -------------------------------------------------------------
 
 dir.create("docs", showWarnings = FALSE)
-writeLines(rss_xml, "docs/feed.xml")
+writeLines(rss_xml, "docs/feed.xml", useBytes = TRUE)
 message(glue("RSS feed written to docs/feed.xml with {length(unique_entries)} items."))
 message("Done!")
 
-
-
+}
